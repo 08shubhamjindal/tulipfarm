@@ -1752,6 +1752,12 @@
 @layer components {
   .sprout-input-group[data-mode='plan'] {
     --chat-mode: var(--sprout-info);
+  }
+  .sprout-input-group[data-mode='app'] {
+    --chat-mode: var(--sprout-warning);
+  }
+  .sprout-input-group[data-mode='plan'],
+  .sprout-input-group[data-mode='app'] {
     border-color: var(--chat-mode);
     box-shadow: 0 0 0 3px color-mix(in oklab, var(--chat-mode) 14%, transparent);
   }

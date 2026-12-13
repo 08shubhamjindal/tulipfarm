@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Badge } from '@tulipfarm/sprout/badge';
 import { Button } from '@tulipfarm/sprout/button';
 import { StatePanel } from '@tulipfarm/sprout/state-panel';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@tulipfarm/sprout/tabs';
+import { Tabs, TabsList, TabsTrigger } from '@tulipfarm/sprout/tabs';
 import { CodeIcon, RefreshIcon, TerminalIcon, WindowIcon } from '@tulipfarm/icons';
 import { AppPreviewFrame } from './app-preview-frame';
 
@@ -69,8 +69,8 @@ export function AppWorkspaceSidebar({
         </div>
       </div>
 
-      <Tabs value={tab} onValueChange={next => setTab(next as AppSidebarTab)}>
-        <div className="border-b px-3 py-1.5">
+      <div className="border-b px-3 py-1.5">
+        <Tabs value={tab} onValueChange={next => setTab(next as AppSidebarTab)}>
           <TabsList>
             <TabsTrigger value="app">
               <WindowIcon size="xs" aria-hidden="true" />
@@ -85,10 +85,12 @@ export function AppWorkspaceSidebar({
               <span>Files</span>
             </TabsTrigger>
           </TabsList>
-        </div>
+        </Tabs>
+      </div>
 
-        <TabsContent value="app">
-          <div className="h-full min-h-96">
+      <div className="flex min-h-0 flex-1 flex-col">
+        {tab === 'app' && (
+          <div className="min-h-0 flex-1">
             <AppPreviewFrame
               workspaceId={workspaceId}
               appId={appId}
@@ -97,10 +99,10 @@ export function AppWorkspaceSidebar({
               reloadKey={reloadKey}
             />
           </div>
-        </TabsContent>
+        )}
 
-        <TabsContent value="activity">
-          <div className="flex flex-col gap-2 p-3">
+        {tab === 'activity' && (
+          <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-3">
             {activity.length === 0 ? (
               <StatePanel
                 kind="empty"
@@ -117,10 +119,10 @@ export function AppWorkspaceSidebar({
               ))
             )}
           </div>
-        </TabsContent>
+        )}
 
-        <TabsContent value="files">
-          <div className="flex flex-col gap-1 p-3">
+        {tab === 'files' && (
+          <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-3">
             {files.length === 0 ? (
               <StatePanel
                 kind="empty"
@@ -137,8 +139,8 @@ export function AppWorkspaceSidebar({
               ))
             )}
           </div>
-        </TabsContent>
-      </Tabs>
+        )}
+      </div>
     </div>
   );
 }

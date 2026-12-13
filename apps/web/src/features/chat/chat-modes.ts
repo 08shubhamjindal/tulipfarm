@@ -15,8 +15,8 @@ export type ActiveChatModeSpec = {
   slashDescription: string;
   slashActiveDescription: string;
   icon: typeof MapIcon;
-  tone: 'default' | 'info';
-  menuTone: 'info' | 'primary';
+  tone: 'default' | 'info' | 'warning';
+  menuTone: 'info' | 'warning' | 'primary';
 };
 
 export const activeChatModeSpecs: Record<ActiveChatMode, ActiveChatModeSpec> = {
@@ -55,12 +55,24 @@ export const activeChatModeSpecs: Record<ActiveChatMode, ActiveChatModeSpec> = {
     slashDescription: 'Enter or leave app mode',
     slashActiveDescription: 'Active · Leave app mode',
     icon: WindowIcon,
-    tone: 'default',
-    menuTone: 'primary',
+    tone: 'warning',
+    menuTone: 'warning',
   },
 };
 
 export const activeChatModes: readonly ActiveChatModeSpec[] = Object.values(activeChatModeSpecs);
+
+export const chatModeToneClass: Record<ActiveChatModeSpec['tone'], string> = {
+  default: 'flex',
+  info: 'flex text-info',
+  warning: 'flex text-warning',
+};
+
+export const chatModeMenuToneClass: Record<ActiveChatModeSpec['menuTone'], string> = {
+  info: 'mt-0.5 flex shrink-0 text-info',
+  warning: 'mt-0.5 flex shrink-0 text-warning',
+  primary: 'mt-0.5 flex shrink-0 text-primary',
+};
 
 export function isChatMode(value: string): value is ChatMode {
   return (chatModes as readonly string[]).includes(value);
