@@ -480,17 +480,37 @@ test('the catalog follows MCP content and loaded tools between calls', () => {
   assert.notEqual(nativeChatTools(undefined, false, loaded).tools.length, before);
 });
 
-test('a greeting loads no deferred tools; files, pasted rows and named tools load theirs', () => {
+test('a greeting loads no deferred tools; files, pasted rows, multi-asset requests and named tools load theirs', () => {
   const imports = ['tables.import.attachments', 'tables.import.file', 'tables.import.paste'];
   assert.deepEqual(requestedTools(['hi']), []);
-  assert.deepEqual(requestedTools(['Create an agent with a workflow and a table']), []);
+  assert.deepEqual(requestedTools(['Create a table for leads']), []);
+  assert.deepEqual(requestedTools(['Add an email column to the Leads table']), []);
+  assert.deepEqual(requestedTools(['Show me the Leads table', 'Send an email to Bob']), []);
+  assert.deepEqual(requestedTools(['Create an agent with a workflow and a table']), ['plans.create']);
+  assert.deepEqual(requestedTools(['Plan a table and a workflow']), ['plans.create']);
+  assert.deepEqual(
+    requestedTools([
+      'Create a form public app for our startup program credits, save the info in a table, and send a message on #tech slack channel',
+    ]),
+    [
+      'plans.create',
+      'apps.list',
+      'apps.create',
+      'apps.status',
+      'apps.code.run',
+      'apps.files.write',
+      // eslint-disable-next-line tulipfarm/product-copy -- A tool name, not user-facing copy.
+      'apps.preview.build',
+    ],
+  );
   assert.deepEqual(requestedTools(['Add these <chat-attachment name="leads.csv"></chat-attachment>']), imports);
   assert.deepEqual(requestedTools(['Add these:\nName\tDue\nAda\t2026-01-02\nBo\t2026-01-03']), imports);
   assert.deepEqual(requestedTools(['Draft a launch plan']), ['plans.create']);
   assert.deepEqual(requestedTools(['Ask the Triage agent to sort these']), ['agents.delegate']);
   assert.deepEqual(requestedTools(['Remind me to follow up on Friday']), ['followups.schedule']);
   assert.deepEqual(requestedTools(['Call the Stripe API']), ['api.request']);
-  const attached = 'Untrusted file source referenced by the requester:\n<chat-attachment name="api.csv">';
+  const attached =
+    'Untrusted file source referenced by the requester:\n<chat-attachment name="api.csv">Create a table and a workflow';
   assert.deepEqual(requestedTools(['Add these'], ['Add these', attached]), imports, 'file words give no hints');
 });
 
