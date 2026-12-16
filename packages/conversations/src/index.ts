@@ -229,6 +229,13 @@ const turnSequenceColumn = (tx: AuthorizationTransaction) => `COALESCE(t.accepte
   (SELECT min(rt.accepted_sequence) FROM ${table(tx, 'tf_conversation_parts')} p
     JOIN ${table(tx, 'tf_conversation_compactions')} c ON c.id = (to_jsonb(p)->>'compaction_id')::uuid
     JOIN ${table(tx, 'tf_conversation_turns')} rt ON rt.id = c.turn_id WHERE p.message_id = m.id AND p.kind = 'compaction'))`;
+const lastMessagePreviewColumn = (tx: AuthorizationTransaction) =>
+  `(SELECT LEFT(regexp_replace(p.text, E'[\\r\\n\\t]+', ' ', 'g'), 140)
+    FROM ${table(tx, 'tf_conversation_messages')} m
+    JOIN ${table(tx, 'tf_conversation_parts')} p ON p.conversation_id = m.conversation_id AND p.message_id = m.id
+    WHERE m.conversation_id = c.id AND p.kind = 'text' AND p.text IS NOT NULL AND btrim(p.text) <> ''
+    ORDER BY m.sequence DESC, p.ordinal ASC LIMIT 1) AS "lastMessagePreview"`;
+
 const pinnedColumn = (tx: AuthorizationTransaction, membership: string) =>
   hasPins(tx)
     ? `EXISTS (SELECT 1 FROM ${table(tx, 'tf_conversation_pins')} pin WHERE pin.conversation_id = c.id AND pin.membership_id = ${membership}) AS pinned`
@@ -1376,7 +1383,8 @@ export function createConversations(runtime: Runtime, skills?: ChatSkills, admis
           () =>
             tx.client.query(
               `SELECT ${chatColumns}, c.project_id AS "projectId",
-            ${pinnedColumn(tx, '$2')}
+            ${pinnedColumn(tx, '$2')},
+            ${lastMessagePreviewColumn(tx)}
           FROM ${table(tx, 'tf_conversations')} c
           LEFT JOIN ${table(tx, 'tf_projects')} p ON p.id = c.project_id
           WHERE c.kind = 'private' AND c.deleted_at IS NULL AND (c.archived_at IS NOT NULL) = $3
@@ -1430,7 +1438,8 @@ export function createConversations(runtime: Runtime, skills?: ChatSkills, admis
         () =>
           tx.client.query(
             `SELECT ${chatColumns}, project_id AS "projectId",
-          ${pinnedColumn(tx, '$2')}
+          ${pinnedColumn(tx, '$2')},
+          ${lastMessagePreviewColumn(tx)}
         FROM ${table(tx, 'tf_conversations')} c
         WHERE kind = 'private' AND deleted_at IS NULL AND (archived_at IS NOT NULL) = $3
         AND project_id IS NOT DISTINCT FROM $7::uuid AND ($7::uuid IS NOT NULL OR (owner_user_id = $1 AND owner_membership_id = $2))
