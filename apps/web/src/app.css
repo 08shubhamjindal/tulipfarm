@@ -250,7 +250,7 @@
   overflow: visible;
 }
 
-[data-sidebar-redesign='true'] .sidebar-redesign-chat-lead [data-slot='agent-mark'],
+[data-sidebar-redesign='true'] .sidebar-redesign-chat-lead [data-slot='monster-avatar'],
 [data-sidebar-redesign='true'] .sidebar-redesign-chat-lead > span:not(.sidebar-redesign-status-dot) {
   width: 20px;
   height: 20px;
@@ -392,7 +392,7 @@
   font-weight: 500;
 }
 
-[data-sidebar-redesign='true'] .sidebar-redesign-chat-lead[data-running='true'] [data-slot='agent-mark'] {
+[data-sidebar-redesign='true'] .sidebar-redesign-chat-lead[data-running='true'] [data-slot='monster-avatar'] {
   box-shadow: 0 0 0 1.5px var(--primary);
 }
 
@@ -2236,36 +2236,6 @@ body:not(:has(.workspace-viewport)) {
     margin: 0;
     font-size: 0.75rem;
     color: #ff6e6e;
-  }
-}
-
-/* Agent marks: a white tulip on one of Linear's label colors, never the brand green. */
-[data-slot='agent-mark'] {
-  background-color: var(--agent-color);
-  &[data-color='indigo'] {
-    --agent-color: #5e6ad2;
-  }
-  &[data-color='cyan'] {
-    --agent-color: #26b5ce;
-  }
-  &[data-color='blue'] {
-    --agent-color: #4ea7fc;
-  }
-  &[data-color='purple'] {
-    --agent-color: #bb87fc;
-  }
-  &[data-color='red'] {
-    --agent-color: #eb5757;
-  }
-  &[data-color='orange'] {
-    --agent-color: #f2994a;
-  }
-  &[data-color='yellow'] {
-    --agent-color: #f2c94c;
-  }
-  & > span {
-    background-color: white;
-    mask: url('/favicon.svg') center / contain no-repeat;
   }
 }
 
