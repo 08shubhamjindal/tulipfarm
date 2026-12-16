@@ -99,7 +99,6 @@ import { PageChromeContext } from '@tulipfarm/sprout/page-header';
 import { ChatHeaderContext } from '@/features/chat/header-context';
 import { useOwnMembership } from '@/features/governance/queries';
 import { BudProvider } from '@/features/chat/bud-provider';
-import { SidebarCoach } from '@/features/coach/sidebar-coach';
 import { WorkspaceQueryProvider } from '@/lib/query';
 import { setAnalyticsWorkspace } from '@/lib/analytics';
 import { setFlagWorkspace, useFlag } from '@/lib/feature-flags';
@@ -108,7 +107,7 @@ import type { RecentSection } from '@/features/navigation/recent-queries';
 import { ReauthorizationBanner } from '@/features/integrations/reauthorization-banner';
 import { CreditsBanner } from '@/features/usage/credits-banner';
 import { ReconnectBanner } from '@/features/workspaces/reconnect-banner';
-import { InboxCount } from '@/features/inbox/inbox';
+import { HeaderInboxCoach } from '@/features/inbox/header-inbox-coach';
 
 export type WorkspacePath =
   | '/$workspaceSlug/settings/soul'
@@ -167,7 +166,6 @@ const InviteMembersPrompt = lazy(() =>
 const QuickTask = lazy(() =>
   import('@/features/task-board/quick-task').then(module => ({ default: module.QuickTask })),
 );
-const InboxList = lazy(() => import('@/features/inbox/inbox-list').then(module => ({ default: module.InboxList })));
 const SidebarNavItem = lazy(() =>
   import('@/features/navigation/sidebar-nav-item').then(module => ({ default: module.SidebarNavItem })),
 );
@@ -189,11 +187,26 @@ const newChat: Page = {
   keywords: ['home', 'ask', 'compose', 'prompt'],
 };
 const forYou: Page = {
-  label: 'For you',
+  label: 'Inbox',
   to: '/$workspaceSlug/hello',
-  icon: SparklesIcon,
-  detail: 'Questions, setup steps, and personalized recommendations',
-  keywords: ['hello', 'coach', 'recommendations', 'suggestions', 'questions', 'onboarding', 'setup'],
+  icon: InboxIcon,
+  detail: 'Approvals, alerts, and workspace suggestions',
+  keywords: [
+    'inbox',
+    'notifications',
+    'approvals',
+    'waiting',
+    'reviews',
+    'for you',
+    'hello',
+    'coach',
+    'needs attention',
+    'recommendations',
+    'suggestions',
+    'questions',
+    'onboarding',
+    'setup',
+  ],
 };
 const chats: Page = {
   label: 'Chats',
@@ -202,13 +215,6 @@ const chats: Page = {
   recent: 'chat',
   detail: 'Browse and continue workspace conversations',
   keywords: ['conversations', 'history', 'messages'],
-};
-const inbox: Page = {
-  label: 'Inbox',
-  to: '/$workspaceSlug/inbox',
-  icon: InboxIcon,
-  detail: 'Tasks and approvals waiting on you',
-  keywords: ['notifications', 'approvals', 'waiting', 'reviews'],
 };
 const tasks: Page = {
   label: 'Tasks',
@@ -435,7 +441,6 @@ const pages = [
   newChat,
   forYou,
   chats,
-  inbox,
   tasks,
   account,
   appearance,
@@ -457,7 +462,6 @@ const pages = [
 export const searchPages = [
   forYou,
   chats,
-  inbox,
   tasks,
   ...workspacePages,
   agentTasks,
@@ -573,28 +577,6 @@ function StandardNavItem({ page }: { page: Page }) {
         onClick={() => setOpenMobile(false)}
       >
         {page.label}
-      </SidebarMenuButton>
-    </SidebarMenuItem>
-  );
-}
-
-function InboxNavItem({ workspaceId }: { workspaceId: string }) {
-  const { workspace } = workspaceRoute.useRouteContext();
-  const { setOpenMobile } = useSidebar();
-  const active = useCurrentPage() === inbox;
-  return (
-    <SidebarMenuItem>
-      <SidebarMenuButton
-        icon={<InboxIcon size="lg" aria-hidden="true" />}
-        tooltip={inbox.label}
-        isActive={active}
-        aria-current={active ? 'page' : undefined}
-        badge={<InboxCount workspaceId={workspaceId} />}
-        nativeButton={false}
-        render={<Link to={inbox.to} params={{ workspaceSlug: workspace.slug }} preload={false} />}
-        onClick={() => setOpenMobile(false)}
-      >
-        {inbox.label}
       </SidebarMenuButton>
     </SidebarMenuItem>
   );
@@ -969,12 +951,9 @@ function saveNavigationOpen(open: boolean) {
 }
 
 function WorkspaceNavigation({ onSearch, backHref }: { onSearch: () => void; backHref: string }) {
-  const { workspace, membershipId } = workspaceRoute.useRouteContext();
+  const { workspace } = workspaceRoute.useRouteContext();
   const { setOpenMobile } = useSidebar();
   const settingsMode = useSettingsMode();
-  const onHello = useLocation({
-    select: location => location.pathname === `/${workspace.slug}/hello`,
-  });
   usePreloadSidebarCode(workspace.slug);
   return (
     <Sidebar collapsible="icon" label={settingsMode ? 'Settings' : workspace.name}>
@@ -1014,8 +993,6 @@ function WorkspaceNavigation({ onSearch, backHref }: { onSearch: () => void; bac
                   <SidebarGroup>
                     <SidebarMenu>
                       <StandardNavItem page={chats} />
-                      {workspace.status === 'ready' && <StandardNavItem page={forYou} />}
-                      {workspace.status === 'ready' && <InboxNavItem workspaceId={workspace.id} />}
                       {workspace.status === 'ready' && <StandardNavItem page={tasks} />}
                     </SidebarMenu>
                   </SidebarGroup>
@@ -1047,9 +1024,6 @@ function WorkspaceNavigation({ onSearch, backHref }: { onSearch: () => void; bac
                 <PeopleItems />
                 <StandardNavItem page={settings} />
               </>
-            )}
-            {!settingsMode && !onHello && workspace.status === 'ready' && membershipId && (
-              <SidebarCoach key={workspace.id} workspaceId={workspace.id} workspaceSlug={workspace.slug} />
             )}
             {creditsShown && workspace.status === 'ready' && (
               <SidebarMenuItem>
@@ -1353,6 +1327,11 @@ function WorkspaceShellContent() {
               />
             </Suspense>
           )}
+          {!settingsMode && membershipId && workspace.status === 'ready' && (
+            <div className={onCalendar ? 'hidden sm:flex' : 'contents'}>
+              <HeaderInboxCoach key={workspace.id} workspaceId={workspace.id} workspaceSlug={workspace.slug} />
+            </div>
+          )}
           {!onCalendar && (
             <span
               title={workspace.name}
@@ -1439,42 +1418,5 @@ function WorkspaceShellContent() {
       </div>
       <Toaster />
     </TooltipProvider>
-  );
-}
-
-export function InboxPage() {
-  const { workspace } = workspaceRoute.useRouteContext();
-  const params = { workspaceSlug: workspace.slug };
-  if (workspace.status === 'ready')
-    return (
-      <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading Inbox…</p>}>
-        <InboxList workspaceId={workspace.id} workspaceSlug={workspace.slug} />
-      </Suspense>
-    );
-  return (
-    <section aria-label={inbox.label} className="flex min-h-0 flex-1 items-center justify-center overflow-auto">
-      <StatePanel
-        heading="h1"
-        kind="unavailable"
-        title={`${inbox.label} isn’t available yet`}
-        description="There is no single inbox yet. Tasks waiting for your answer or review are listed in Tasks, workflow runs waiting for a person are in each workflow’s run history, and your conversations are in Chats."
-      >
-        <div className="flex flex-wrap justify-center gap-2">
-          <Button nativeButton={false} render={<Link to="/$workspaceSlug/agent-tasks" params={params} />}>
-            Open tasks
-          </Button>
-          <Button
-            variant="outline"
-            nativeButton={false}
-            render={<Link to="/$workspaceSlug/workflows" params={params} />}
-          >
-            Open workflows
-          </Button>
-          <Button variant="outline" nativeButton={false} render={<Link to="/$workspaceSlug/chat" params={params} />}>
-            Open chats
-          </Button>
-        </div>
-      </StatePanel>
-    </section>
   );
 }
