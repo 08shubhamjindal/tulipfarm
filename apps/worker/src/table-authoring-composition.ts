@@ -1,7 +1,7 @@
 import { createWorkspaceTableAuthoring } from '@tulipfarm/workspaces/table-authoring';
 import { withGitHubSourceAuthorization } from '@tulipfarm/github/source-runtime';
 import { createAgentAuthoring } from '@tulipfarm/agents/authoring';
-import { createTablePublication } from '@tulipfarm/tables/execution';
+import { createTableProposalCompletionTelemetry, createTablePublication } from '@tulipfarm/tables/execution';
 import { createAuthoringGitHubSubscriptions } from '@tulipfarm/workflows/github-triggers';
 import { retryError } from '@tulipfarm/observability';
 import { tableExecutionAccess } from './table-access.ts';
@@ -16,6 +16,7 @@ export function createTableAuthoringComposition() {
     runtime,
     prepareRevision: tables.prepareTableDefinition,
   });
+  const recordTableProposalCompleted = createTableProposalCompletionTelemetry({ runtime });
   return {
     runtime,
     githubSubscriptions,
@@ -32,6 +33,7 @@ export function createTableAuthoringComposition() {
           throw retryError('table-publication-retry', error);
         }
       },
+      recordTableProposalCompleted,
       async prepareAgentDefinition(workspaceId: string, commandId: string) {
         return (await agents.prepare(workspaceId, commandId)).status;
       },
