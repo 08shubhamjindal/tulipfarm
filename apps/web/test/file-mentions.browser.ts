@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createBuiltAppServer as createServer } from './built-app.fixture.ts';
 import { chromium } from 'playwright';
+import { openChatList } from './browser-controls.ts';
 import { createWorkspaceFixture } from './workspace.fixture.ts';
 import { chatCatalog } from './chat-catalog.fixture.ts';
 import { membership, credits, governance } from './chat-query.fixture.ts';
@@ -212,6 +213,23 @@ test(
       await page.getByRole('region', { name: 'Canvas', exact: true }).waitFor();
       await page.getByRole('tab', { name: revenue.name, exact: true }).waitFor();
       assert.equal(page.url(), chatUrl, 'the chat remains open');
+
+      await page.goto(`${server.resolvedUrls.local[0]}${workspace.slug}`);
+      await editor.click();
+      await editor.pressSequentially('@q');
+      await list.waitFor();
+      await list.getByRole('option').filter({ hasText: revenue.name }).waitFor();
+      await editor.press('Enter');
+      await list.waitFor({ state: 'detached' });
+      assert.match(await editor.textContent(), /Q3 revenue summary\.pdf/);
+      await openChatList(page);
+      await page.getByRole('button', { name: 'Discard changes', exact: true }).click();
+      await page.waitForURL(new RegExp(`/${workspace.slug}/chat$`));
+      await page.getByRole('link', { name: 'New chat', exact: true }).click();
+      await page.waitForURL(new RegExp(`/${workspace.slug}$`));
+      await editor.waitFor();
+      assert.equal(await editor.textContent(), '');
+      assert.equal(await page.getByText(/The assistant reads this file from Files/).count(), 0);
       assert.deepEqual(errors, []);
     } finally {
       await context.close();
