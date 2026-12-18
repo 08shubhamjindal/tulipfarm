@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use axum::{
     extract::{ConnectInfo, Request},
-    http::{HeaderValue, Method, StatusCode, header, uri::Authority},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header, uri::Authority},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -18,9 +18,12 @@ const LIVE: &str = "/v1/health/live";
 const READY: &str = "/v1/health";
 
 pub(super) struct Policy {
+    pub(super) auth_options: bool,
+    pub(super) guide_options: bool,
     proxied: bool,
     api_host: Option<String>,
-    web_origin: HeaderValue,
+    pub(super) web_origin: HeaderValue,
+    headers: HeaderMap,
     general: Budget,
     diagnostics: Budget,
 }
@@ -62,15 +65,19 @@ impl Policy {
             .transpose()
             .context("invalid TULIPFARM_API_ORIGIN")?
             .and_then(|url| url.host_str().map(|s| s.trim_end_matches('.').to_owned()));
+        let web_origin = HeaderValue::from_str(
+            &origin(web)
+                .context("invalid WEB_ORIGIN")?
+                .origin()
+                .ascii_serialization(),
+        )?;
         Ok(Self {
+            auth_options: false,
+            guide_options: false,
             proxied,
             api_host,
-            web_origin: HeaderValue::from_str(
-                &origin(web)
-                    .context("invalid WEB_ORIGIN")?
-                    .origin()
-                    .ascii_serialization(),
-            )?,
+            headers: Self::response_headers(web_origin.clone()),
+            web_origin,
             general: Budget::new(max),
             diagnostics: Budget::new(6),
         })
@@ -101,7 +108,17 @@ impl Policy {
 
     pub(super) fn native(&self, request: &Request, has_fallback: bool) -> bool {
         let path = request.uri().path();
-        if !matches!(path, "/" | LIVE | READY)
+        let auth =
+            self.auth_options && path == super::snapshot::AUTH && request.method() == Method::GET;
+        let guide = self.guide_options
+            && path == super::snapshot::GUIDE
+            && request.method() == Method::GET
+            && request
+                .headers()
+                .get_all(header::ORIGIN)
+                .iter()
+                .eq([&self.web_origin]);
+        if !(matches!(path, "/" | LIVE | READY) || auth || guide)
             || !matches!(
                 *request.method(),
                 Method::GET | Method::HEAD | Method::OPTIONS
@@ -129,6 +146,7 @@ impl Policy {
     pub(super) async fn respond(&self, mut request: Request, ip: IpAddr, next: Next) -> Response {
         let path = request.uri().path();
         let options = request.method() == Method::OPTIONS;
+        let guide = path == super::snapshot::GUIDE;
         let invalid = options
             && [header::ORIGIN, header::ACCESS_CONTROL_REQUEST_METHOD]
                 .iter()
@@ -156,6 +174,11 @@ impl Policy {
             next.run(request).await
         };
         self.decorate(&mut response);
+        if guide {
+            response
+                .headers_mut()
+                .remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+        }
         if options && !invalid {
             let headers = response.headers_mut();
             headers.insert(
@@ -195,7 +218,15 @@ impl Policy {
 
     pub(super) fn decorate(&self, response: &mut Response) {
         let headers = response.headers_mut();
-        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, self.web_origin.clone());
+        headers.reserve(self.headers.len());
+        for (name, value) in &self.headers {
+            headers.insert(name, value.clone());
+        }
+    }
+
+    fn response_headers(web_origin: HeaderValue) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, web_origin);
         for (name, value) in [
             ("vary", "Origin"),
             ("access-control-allow-credentials", "true"),
@@ -222,6 +253,7 @@ impl Policy {
         ] {
             headers.insert(name, HeaderValue::from_static(value));
         }
+        headers
     }
 }
 
