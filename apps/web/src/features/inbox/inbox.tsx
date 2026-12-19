@@ -99,6 +99,8 @@ export function useInbox(workspaceId: string) {
     key: ['inbox', workspaceId] as const,
     load: signal => readInbox(workspaceId, signal),
     staleTime: 15_000,
+    pollWhile: () => true,
+    interval: 15_000,
   });
   const nextWake = read.state.kind === 'ready' ? read.state.data.nextWake : null;
   const { refresh } = read;
