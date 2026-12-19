@@ -16,6 +16,7 @@ import {
 import { canonicalJson } from '@tulipfarm/tables/canonical';
 import { relation, type AgentTransaction } from './store.ts';
 import { requireAgentPermission } from './saved-policy.ts';
+import { requirePersonalDefinitionSources } from './personal-definition-sources.ts';
 import { requireNoMcpDerived } from '@tulipfarm/access';
 
 export async function requireDraftSources(
@@ -31,6 +32,7 @@ export async function requireDraftSources(
   chatReview = false,
   readOnly = false,
   savedDefinition = false,
+  archivedTargets?: ReadonlySet<string>,
 ): Promise<void> {
   await currentMember(tx, actor);
   await lockAuthorization(tx);
@@ -43,7 +45,14 @@ export async function requireDraftSources(
     else if (slackTurn && source.kind === 'shared-slack-turn') await slackTurn(source.eventId);
     else if (privateConversation && source.kind === 'private-conversation') await privateConversation(source);
     else await requireProtectedSource(tx, actor, source, runId, publicOnly, readOnly || savedDefinition);
-    if (source.kind === 'agent-definition') await requireAgentPermission(tx, actor, source.agentId, 'read');
+    if (source.kind === 'agent-definition') {
+      if (
+        !archivedTargets?.has(source.agentId) &&
+        sources.some(input => input.kind === 'agent-definition' && input.agentId === source.agentId)
+      )
+        await requireAgentPermission(tx, actor, source.agentId, 'read');
+      else await requirePersonalDefinitionSources(tx, [{ ...source, revision: 'all-saved-revisions' }], actor);
+    }
   }
 }
 

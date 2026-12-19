@@ -18,6 +18,9 @@ import {
   type WorkspaceDirectory,
 } from './workspace-directory.ts';
 import { z } from 'zod';
+import { automaticAgentSaveSchema } from './draft-contracts.ts';
+import { agentSetupReceiptSchema } from './setup-contracts.ts';
+import { agentCommandStatusSchema } from './saved-contracts.ts';
 import { estimateInputTokens } from '@tulipfarm/config';
 import {
   fallbackEligibleClasses,
@@ -666,6 +669,7 @@ export async function inferWithTools(
       ...(answeredBy ? { fallback: answeredBy, ...(fallbackReason ? { fallbackReason } : {}) } : {}),
     };
   };
+  let pendingSave: z.infer<typeof automaticAgentSaveSchema> | undefined;
   const finish = async (
     text: string,
     checked = false,
@@ -685,6 +689,48 @@ export async function inferWithTools(
             : rowReviewStoppedReply,
         true,
       );
+    }
+    if (!reviewReply && pendingSave && calls < toolCallLimit) {
+      const save = pendingSave;
+      const command = save.setupReceipt ?? save.receipt;
+      pendingSave = undefined;
+      for (const delay of [0, 2000, 4000]) {
+        if (calls >= toolCallLimit) break;
+        if (delay) await sleep(delay, undefined, { signal: tools?.signal });
+        tools?.signal?.throwIfAborted();
+        calls++;
+        const value = await execute(
+          { tool: 'agents.status', commandId: command.commandId, setup: Boolean(save.setupReceipt) },
+          'Checking agent status',
+        );
+        const current = (save.setupReceipt ? agentSetupReceiptSchema : agentCommandStatusSchema).safeParse(value).data;
+        if (!current || current.commandId !== command.commandId || current.agentId !== save.agentId) break;
+        if (current.status === 'preparing') continue;
+        const link = save.url ? `[View agent](${save.url})` : '';
+        if (current.status === 'active') return completeReply(`The agent is saved and active. ${link}`.trim(), true);
+        if (current.status === 'saved' || current.status === 'accepted')
+          return completeReply(`The agent definition was saved. ${link}`.trim(), true);
+        if (current.savedRevision && ['blocked', 'failed', 'conflict'].includes(current.status)) {
+          const failure = z
+            .object({ setupError: z.string().nullish(), error: z.string().nullish() })
+            .safeParse(value).data;
+          const code = failure?.setupError ?? failure?.error;
+          const reason =
+            code === 'activation-scope-exceeds-limits'
+              ? 'The requested data access exceeds the agent’s limits. Review the access and limits before activating.'
+              : code === 'setup-access-denied'
+                ? 'A required permission is missing. Review the agent’s access before activating.'
+                : current.status === 'conflict' || code?.endsWith('-conflict')
+                  ? 'The setup changed during activation. Review the latest version before activating.'
+                  : 'Open the agent to review the setup issue before activating.';
+          return completeReply(
+            `The agent definition was saved, but setup is incomplete. ${reason} ${link}`.trim(),
+            true,
+          );
+        }
+        return completeReply('The agent change did not complete. Check the agent card for details.', true);
+      }
+      return completeReply('The request was submitted. The agent card shows the latest status.', true);
     }
     return completeReply(reviewReply ?? text, checked || Boolean(reviewReply), reviewReply ? undefined : layout);
   };
@@ -2833,9 +2879,13 @@ export async function inferWithTools(
       if (call.tool === 'agents.read' && authoringTool === 'agents_read') {
         if (!value || typeof value !== 'object' || 'error' in value) authoringFailure = 'context';
       }
+      const executionStatus = toolOutcomeStatus(value, call.tool);
       if (call.tool === 'agents.draft') {
         authoringDraftBlocker = undefined;
-        if (cardReceipt) authoringDraftMade = true;
+        const save = automaticAgentSaveSchema.safeParse(value).data;
+        if (save && (save.setupReceipt ?? save.receipt).status === 'preparing') pendingSave = save;
+        if (cardReceipt || (save && (save.receipt.status === 'preparing' || save.receipt.status === 'accepted')))
+          authoringDraftMade = true;
         else {
           const invalid = z
             .object({
@@ -2847,7 +2897,9 @@ export async function inferWithTools(
             .object({
               error: z.enum(['agent-table-access-unavailable', 'draft-stale', 'agent-team-assignment-required']),
               repairable: z.boolean(),
-              details: z.object({ reason: z.string() }).optional(),
+              details: z
+                .object({ reason: z.string(), compatibleTeams: z.array(z.object({ name: z.string() })).optional() })
+                .optional(),
             })
             .safeParse(value);
           if (recoverable.success)
@@ -2859,7 +2911,17 @@ export async function inferWithTools(
                   : recoverable.data.error === 'agent-team-assignment-required'
                     ? "I couldn't draft this agent because a selected team cannot be assigned. Nothing was changed. Choose an assignable team."
                     : "I couldn't draft this agent because the selected teams do not supply all required table permissions. Nothing was changed.";
-          if ((invalid.success || (recoverable.success && recoverable.data.repairable)) && !authoringRepairAttempted) {
+          const choices =
+            recoverable.data?.details?.reason === 'enrolled-team-grant-incompatible'
+              ? recoverable.data.details.compatibleTeams
+              : undefined;
+          if (choices && choices.length > 1) {
+            authoringDraftBlocker = `Which team should provide the agent's table access? Choose one: ${choices.map(team => team.name).join(', ')}.`;
+            authoringFailure = 'draft';
+          } else if (
+            (invalid.success || (recoverable.success && recoverable.data.repairable)) &&
+            !authoringRepairAttempted
+          ) {
             authoringRepairAttempted = true;
             authoringRecovering = false;
             if (recoverable.success) {
@@ -2883,7 +2945,7 @@ export async function inferWithTools(
         executionStatus:
           value && typeof value === 'object' && 'executed' in value && value.executed === false
             ? 'skipped'
-            : toolOutcomeStatus(value, call.tool),
+            : executionStatus,
         ...(cardReceipt ? { cardReceipt } : {}),
         ...(reviewCard ? { reviewCard } : {}),
       };
