@@ -1,4 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { packageIdentity } from './system-package-compiler.ts';
+import { checkpointsInstalled, eligibleResponder, readCheckpoint, setCheckpoint } from './assignment-checkpoints.ts';
+export { checkpointInputSchema, checkpointSchema } from './assignment-checkpoints.ts';
 import { z } from 'zod';
 import {
   AccessDenied,
@@ -205,6 +209,7 @@ export const rowAttachmentsInputSchema = z
 export const rowAttachmentsSchema = z.object({ attachments: z.array(rowAttachmentSchema) });
 
 export const rowInboxItemSchema = z.object({
+  checkpointId: z.uuid().optional(),
   id: z.uuid(),
   kind: z.enum(['assigned', 'waiting', 'finished', 'failed', 'mention', 'reminder']),
   tableId: z.uuid(),
@@ -314,6 +319,45 @@ export const assignmentLimitsInputSchema = z.strictObject({
 export type AssignmentLimits = z.infer<typeof assignmentLimitsSchema>;
 
 const iso = (value: unknown) => (value instanceof Date ? value.toISOString() : String(value));
+
+export async function installedResultReadable(
+  tx: AgentTransaction,
+  actor: HumanActor,
+  runId: string,
+  stepId: string,
+  output: unknown,
+) {
+  if (stepId !== 'triage' || !('commonVersion' in tx) || !(Number(tx.commonVersion) >= 161)) return false;
+  const parsed = z.strictObject({ result: z.string() }).safeParse(output);
+  if (!parsed.success) return false;
+  const source = (
+    await tx.client.query(
+      `SELECT r.input->>'tableId' AS table_id, o.record_id, o.outcome, i.id, r.revision
+     FROM ${relation(tx, 'tf_workflow_runs')} r
+     JOIN LATERAL (SELECT * FROM ${relation(tx, 'tf_support_outcomes')} WHERE run_id=r.id ORDER BY id DESC LIMIT 1) o ON o.record_id::text=r.input->>'recordId'
+     JOIN ${relation(tx, 'tf_system_package_installations')} i ON i.id=o.installation_id
+     WHERE r.id=$1 AND r.membership_id=$2 AND i.identities->>'tickets'=r.input->>'tableId'
+       AND r.trigger_id='row' AND r.input->>'event'='created'
+       AND i.package->'package'->>'name'='support-desk' AND i.package->'package'->>'version'='1.2.0'
+       AND i.identities->>'support-desk-triage'=r.workflow_id::text`,
+      [runId, actor.membershipId],
+    )
+  ).rows[0];
+  if (
+    !source ||
+    source.outcome?.status !== 'verified' ||
+    source.revision !== packageIdentity(source.id, 'revision:support-desk-triage')
+  )
+    return false;
+  try {
+    if (!isDeepStrictEqual(JSON.parse(parsed.data.result), source.outcome)) return false;
+    await requireRow(tx, actor, z.uuid().parse(source.table_id), z.uuid().parse(source.record_id));
+    return true;
+  } catch (error) {
+    if (error instanceof AccessDenied || error instanceof SyntaxError || error instanceof z.ZodError) return false;
+    throw error;
+  }
+}
 
 export async function requireRow(tx: AgentTransaction, actor: HumanActor, tableId: string, rowId: string) {
   await requireTablePermission(tx, actor, tableId, 'table.row.read');
@@ -822,6 +866,16 @@ export function createRowWork(
         return rowAttachmentsSchema.parse({ attachments: (await listRowAttachments(tx, tableId, rowId)).description });
       }),
 
+    checkpoint: (workspaceId: string, userId: string, tableId: string, rowId: string) =>
+      as(workspaceId, userId, async (tx, actor) => {
+        await requireRow(tx, actor, tableId, rowId);
+        return readCheckpoint(tx, actor.membershipId, tableId, rowId);
+      }),
+    setCheckpoint: (workspaceId: string, userId: string, tableId: string, rowId: string, input: unknown) =>
+      as(workspaceId, userId, async (tx, actor) => {
+        await requireEvidenceWrite(tx, actor, tableId, rowId);
+        return setCheckpoint(tx, actor.membershipId, tableId, rowId, input);
+      }),
     assignmentEvidence: (workspaceId: string, userId: string, tableId: string, rowId: string) =>
       as(workspaceId, userId, async (tx, actor) => {
         await requireRow(tx, actor, tableId, rowId);
@@ -1075,10 +1129,17 @@ export function createRowWork(
       as(workspaceId, userId, async (tx, actor) => {
         const rows = (
           await tx.client.query(
-            `SELECT i.*,COALESCE(g.definition->>'label',c.display_name) AS table_name FROM ${relation(tx, 'tf_inbox_items')} i
+            `SELECT i.*,${checkpointsInstalled(tx) ? 'cp.id' : 'NULL::uuid'} AS checkpoint_id,COALESCE(g.definition->>'label',c.display_name) AS table_name FROM ${relation(tx, 'tf_inbox_items')} i
+            ${checkpointsInstalled(tx) ? `LEFT JOIN ${relation(tx, 'tf_assignment_checkpoints')} cp ON i.kind='waiting' AND cp.id=i.source_id` : ''}
             JOIN ${relation(tx, 'tf_table_catalog')} c ON c.id=i.table_id AND c.archived_at IS NULL
             LEFT JOIN ${relation(tx, 'tf_table_generations')} g ON g.table_id=i.table_id AND g.state='active'
             WHERE i.membership_id=$1 AND i.done_at IS NULL AND i.resolved_at IS NULL
+            ${
+              checkpointsInstalled(tx)
+                ? `AND (cp.id IS NULL OR (cp.retired_at IS NULL AND EXISTS(SELECT FROM ${relation(tx, 'tf_row_assignments')} a
+              WHERE a.table_id=cp.table_id AND a.row_id=cp.row_id AND a.generation=cp.generation AND a.run_state NOT IN ('done','stopped'))))`
+                : ''
+            }
             ORDER BY i.created_at DESC,i.id LIMIT 200`,
             [actor.membershipId],
           )
@@ -1099,13 +1160,19 @@ export function createRowWork(
             () => false,
           );
           if (!readable) continue;
+          if (row.checkpoint_id && !(await eligibleResponder(tx, actor.membershipId, row.table_id, row.row_id)))
+            continue;
           items.push({
             id: row.id,
             kind: row.kind,
             tableId: row.table_id,
             tableName: row.table_name,
             rowId: row.row_id,
-            ...(row.kind === 'waiting' || row.kind === 'failed' ? { taskId: row.source_id } : {}),
+            ...(row.checkpoint_id
+              ? { checkpointId: row.checkpoint_id }
+              : row.kind === 'waiting' || row.kind === 'failed'
+                ? { taskId: row.source_id }
+                : {}),
             ...(row.kind === 'reminder' ? { reminderId: row.source_id } : {}),
             ...(row.table_id === tasksId && keys.has(row.row_id) ? { taskKey: keys.get(row.row_id) } : {}),
             summary: row.summary,

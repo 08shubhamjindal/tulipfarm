@@ -53,6 +53,9 @@ import {
 type CodeWork = { kind: 'code'; job: SnippetJob };
 type AgentWork = {
   kind: 'agent';
+  workflowId: string;
+  runId: string;
+  stepId: string;
   workspaceId: string;
   userId: string;
   taskId?: string | undefined;
@@ -97,6 +100,7 @@ type DecideWork = {
 };
 type HttpWork = {
   kind: 'http';
+  readback?: boolean;
   operationId: string;
   method: string;
   url: string;
@@ -111,8 +115,34 @@ export const httpWriteReceiptSchema = z.object({
   deadline: z.number().int().positive(),
   operationId: z.string().min(1).max(200),
   fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
-  state: z.enum(['dispatching', 'unsent', 'unresolved']),
+  state: z.enum(['dispatching', 'unsent', 'reading', 'unresolved']),
 });
+const operationResult = z.strictObject({
+  operationId: z.string(),
+  target: z.string(),
+  state: z.literal('completed'),
+  result: z.strictObject({
+    status: z
+      .number()
+      .int()
+      .min(200)
+      .max(299)
+      .refine(status => status !== 202),
+    headers: z.record(z.string(), z.string()),
+    body: z.string(),
+  }),
+});
+
+function confirmedResult(response: Awaited<ReturnType<typeof requestHttp>>, operationId: string, target: string) {
+  if (response.status !== 200 || !/^application\/json(?:;|$)/i.test(response.headers['content-type'] ?? '')) return;
+  try {
+    const proof = operationResult.parse(JSON.parse(response.body));
+    if (proof.operationId === operationId && proof.target === target && payloadSchema.safeParse(proof.result).success)
+      return proof.result;
+  } catch {
+    return;
+  }
+}
 export function retryableWrite(output: unknown) {
   const parsed = httpWriteReceiptSchema.safeParse(output);
   return (
@@ -147,6 +177,7 @@ export function createWorkflowExecution(deps: {
     completed?: { job: SnippetJob; result: SnippetResult },
     agent?: {
       work: AgentWork;
+      handoff?: string;
       taskId?: string | undefined;
       result?: Awaited<ReturnType<AgentTaskClient['result']>> | undefined;
       failed?: boolean;
@@ -507,6 +538,9 @@ export function createWorkflowExecution(deps: {
             return fail('activation-unavailable');
           const task: AgentWork = {
             kind: 'agent',
+            workflowId: idSchema.parse(raw.workflow_id),
+            runId: work.runId,
+            stepId: step.id,
             workspaceId: work.workspaceId,
             userId: z.string().parse(raw.user_id),
             taskId,
@@ -529,6 +563,12 @@ export function createWorkflowExecution(deps: {
               work.runId,
             ]);
           }
+          if (
+            agent?.handoff !== undefined &&
+            agent.work.stepId === step.id &&
+            agent.work.request?.requestId === task.request?.requestId
+          )
+            return failStep('agent-handoff-required', agent.handoff, 'blocked');
           if (agent && agent.work.request?.requestId === task.request?.requestId && agent.failed)
             return fail('agent-task-unavailable');
           if (agent && agent.work.taskId === task.taskId && agent.failed) return fail('agent-task-unavailable');
@@ -539,7 +579,7 @@ export function createWorkflowExecution(deps: {
             );
             return { kind: 'wait', seconds: 2 };
           }
-          if (agent && agent.work.taskId === task.taskId && agent.result) {
+          if (agent && agent.work.stepId === step.id && agent.work.taskId === task.taskId && agent.result) {
             if (agent.result.status === 'completed') {
               await tx.client.query(
                 `UPDATE ${table(tx, 'tf_workflow_steps')} SET status='completed',output=$3 WHERE run_id=$1 AND step_id=$2`,
@@ -672,16 +712,57 @@ export function createWorkflowExecution(deps: {
             await record('unresolved');
             return failStep('http-outcome-unresolved', null, 'blocked');
           };
-          const answered = http?.work.operationId === operationId && http.work.url === request.url;
+          const answered =
+            http?.work.operationId === operationId && http.work.url === request.url && !http.work.readback;
           if (answered && http.error) {
-            if (write && !http.unsent) return unresolved();
+            if (write && !http.unsent) return step.readback ? { kind: 'continue' } : unresolved();
             if (write) await record('unsent');
             return fail(`http-${http.error}`);
           }
-          if (answered && http.result) {
+          let result = answered ? http.result : undefined;
+          if (
+            !result &&
+            step.readback &&
+            stored?.success &&
+            stored.data.fingerprint === fingerprint &&
+            (stored.data.state === 'dispatching' || stored.data.state === 'reading')
+          ) {
+            const input: unknown = body && JSON.parse(body);
+            const target =
+              input &&
+              typeof input === 'object' &&
+              !Array.isArray(input) &&
+              Object.hasOwn(input, step.readback.targetField)
+                ? (input as Record<string, unknown>)[step.readback.targetField]
+                : undefined;
+            if (typeof target !== 'string' || !target.trim() || stored.data.deadline <= Date.now()) return unresolved();
+            const url = new URL(step.readback.url);
+            url.searchParams.set('operationId', operationId);
+            if (stored.data.state === 'dispatching') {
+              await record('reading');
+              return {
+                kind: 'http',
+                readback: true,
+                method: 'GET',
+                url: url.href,
+                operationId,
+                headers: step.credential ? { [step.credential.header]: headers[step.credential.header]! } : {},
+              };
+            }
+            if (
+              !http?.work.readback ||
+              http.work.operationId !== operationId ||
+              http.work.url !== url.href ||
+              !http.result
+            )
+              return unresolved();
+            result = confirmedResult(http.result, operationId, target);
+            if (!result) return unresolved();
+          }
+          if (result) {
             await tx.client.query(
               `UPDATE ${table(tx, 'tf_workflow_steps')} SET status='completed',output=$3 WHERE run_id=$1 AND step_id=$2`,
-              [work.runId, step.id, JSON.stringify(http.result)],
+              [work.runId, step.id, JSON.stringify(result)],
             );
             await tx.client.query(`UPDATE ${table(tx, 'tf_workflow_runs')} SET status='running' WHERE id=$1`, [
               work.runId,
@@ -819,13 +900,17 @@ export function createWorkflowExecution(deps: {
     }
     if (progress.kind === 'agent') {
       let agentOutcome: {
+        handoff?: string;
         taskId?: string | undefined;
         result?: Awaited<ReturnType<AgentTaskClient['result']>> | undefined;
         failed?: true;
       };
       try {
         if (progress.request) {
-          if (typeof options.agentTasks?.start !== 'function') agentOutcome = { failed: true };
+          const installed = await options.installedAgent?.({ ...progress, request: progress.request });
+          if (installed?.status === 'blocked') agentOutcome = { handoff: installed.text };
+          else if (installed) agentOutcome = installed.status === 'failed' ? { failed: true } : { result: installed };
+          else if (typeof options.agentTasks?.start !== 'function') agentOutcome = { failed: true };
           else {
             const task = await options.agentTasks.start(progress.workspaceId, progress.userId, progress.request);
             agentOutcome = { taskId: task?.id };

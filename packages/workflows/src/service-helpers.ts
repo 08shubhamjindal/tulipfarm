@@ -330,8 +330,25 @@ export type WorkflowOptions = ProviderOptions & {
   snippets?: SnippetClient;
   codeSteps?: boolean;
   agentTasks?: AgentTaskClient;
+  installedAgent?: (input: {
+    workspaceId: string;
+    userId: string;
+    workflowId: string;
+    runId: string;
+    stepId: string;
+    request: Parameters<AgentTaskClient['start']>[2];
+  }) => Promise<
+    { status: 'completed'; text: string } | { status: 'blocked'; text: string } | { status: 'failed' } | undefined
+  >;
   agentSteps?: boolean;
   agentResultReadable?: AgentResultReadable;
+  installedResultReadable?: (
+    tx: AuthorizationTransaction,
+    actor: HumanActor,
+    runId: string,
+    stepId: string,
+    output: unknown,
+  ) => Promise<boolean>;
   codingRuns?: CodingStepRunner;
   codingSteps?: boolean;
   slackActions?: SlackClient;
