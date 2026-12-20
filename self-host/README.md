@@ -7,7 +7,7 @@ curl -fsSL https://tulipfarm.ai/install.sh | sh
 tulipfarm web
 ```
 
-See the [root README](../README.md#run) for Homebrew, Ubuntu/Debian `apt-get`, and `npx` install options.
+See [other installation options](../README.md#other-installation-options) in the root README to run from `npx` or from source.
 
 ### Use a local Ollama model for chat
 
