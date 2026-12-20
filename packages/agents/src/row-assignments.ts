@@ -7,12 +7,28 @@ import { taskFields, type RunState } from '@tulipfarm/tables/tasks-table';
 import { canWriteTask, privateTasksInstalled, resolveTaskResponders } from '@tulipfarm/tables/task-privacy';
 import { enqueueTaskOriginUpdate } from '@tulipfarm/tables/task-origin';
 import type { TableDefinition, TableValues } from '@tulipfarm/tables/definition';
-import { agentCompatibility, relation, type AgentStorage, type AgentTransaction } from './store.ts';
+import {
+  agentCompatibility,
+  hasAssignmentEvidence,
+  relation,
+  type AgentStorage,
+  type AgentTransaction,
+} from './store.ts';
 import { lockTask } from './task-approval-gate.ts';
 import { recordsTaskFailure } from './task-pause.ts';
 import { relationInstalled } from '@tulipfarm/workspace-storage/transaction-reads';
 import { agentDefinitionSchema, defaultTaskLimits } from './contracts.ts';
 import { resolveTaskWaitingRecipients } from './escalation-recipients.ts';
+import {
+  completionGate,
+  evidenceBrief,
+  type AssignmentIdentity,
+  heldRetries,
+  maxEvidenceRetries,
+  parseEvidenceLine,
+  recordReadbackEvidence,
+  type EvidenceClaim,
+} from './assignment-evidence.ts';
 import { listRowAttachments, type RowAttachment } from './row-attachments.ts';
 import { createRowClarification, parseClarificationBlock } from './task-clarifications.ts';
 import {
@@ -82,11 +98,13 @@ export function readRunReply(text: string, now = new Date()) {
   let reason: string | null = null;
   let wakeAt: Date | null = null;
   const waitFor: WaitConditionSpec[] = [];
+  const evidence: EvidenceClaim[] = [];
   const kept: string[] = [];
   for (const line of text.split('\n')) {
     const status = /^\s*\**STATUS:\**\s*(done|waiting|continue)\b\s*(.*)$/i.exec(line);
     const wake = /^\s*\**WAKE:\**\s*(\S+)\s*$/i.exec(line);
     const wait = parseWaitForLine(line);
+    const claim = parseEvidenceLine(line);
     if (status) {
       outcome = status[1]!.toLowerCase() as Outcome;
       reason = status[2]?.trim().slice(0, 200) || null;
@@ -96,9 +114,11 @@ export function readRunReply(text: string, now = new Date()) {
         wakeAt = at;
     } else if (wait) {
       waitFor.push(wait);
+    } else if (claim) {
+      evidence.push(claim);
     } else kept.push(line);
   }
-  return { outcome, reason, wakeAt, waitFor, note: kept.join('\n').trim() };
+  return { outcome, reason, wakeAt, waitFor, evidence, note: kept.join('\n').trim() };
 }
 
 function displayValue(definition: TableDefinition, fieldId: string, values: TableValues): string | null {
@@ -176,7 +196,14 @@ const fileNames = (files: readonly RowAttachment[] | undefined) =>
 const rowFileSources = (tableId: string, files: readonly RowAttachment[]): RowFileSource[] =>
   files.map(file => ({ kind: 'row-attachment', tableId, attachmentId: file.id }));
 
-async function runBrief(tx: AgentTransaction, tableId: string, rowId: string, agentName: string, agentId?: string) {
+async function runBrief(
+  tx: AgentTransaction,
+  tableId: string,
+  rowId: string,
+  agentName: string,
+  agentId?: string,
+  assignmentGeneration?: number,
+) {
   const generation = await activeGeneration(tx, tableId);
   const row = await readRecord(tx, generation, rowId);
   if (!row) return null;
@@ -236,6 +263,10 @@ async function runBrief(tx: AgentTransaction, tableId: string, rowId: string, ag
       `- Default GitHub connection: ${defaults.githubConnection.kind} (${defaults.githubConnection.id})${defaults.githubConnection.allowWrites ? ', authorized for commits and pull requests' : ', read-only'}`,
     );
   }
+  const evidenceLines =
+    assignmentGeneration === undefined
+      ? []
+      : await evidenceBrief(tx, { table_id: tableId, row_id: rowId, generation: assignmentGeneration });
   const text = [
     `You are ${agentName}, assigned to a row in the table "${definition.label}" (${taskKey ? `task ${taskKey}, ` : ''}table ${tableId}, row ${rowId}). Work on it now, on behalf of the member who assigned it.`,
     '',
@@ -243,6 +274,7 @@ async function runBrief(tx: AgentTransaction, tableId: string, rowId: string, ag
     'Row fields:',
     ...fields,
     '',
+    ...evidenceLines,
     thread.length ? 'Row thread, oldest first:' : 'The row thread is empty.',
     ...thread,
     '',
@@ -434,6 +466,38 @@ async function blocker(
   return canEdit ? null : 'Needs reassignment';
 }
 
+async function releaseHeld(tx: AgentTransaction) {
+  if (!hasAssignmentEvidence(tx)) return;
+  const assignments = relation(tx, 'tf_row_assignments');
+  const rows = z
+    .array(
+      z.object({ table_id: z.uuid(), row_id: z.uuid(), generation: z.coerce.number(), completion_hold: z.string() }),
+    )
+    .parse(
+      (
+        await tx.client.query(
+          `WITH batch AS (SELECT table_id,row_id FROM ${assignments}
+          WHERE current_task_id IS NULL AND run_state='waiting' AND pending_wakes=0 AND completion_hold IS NOT NULL
+          ORDER BY hold_checked_at NULLS FIRST,table_id,row_id LIMIT 50 FOR UPDATE SKIP LOCKED)
+          UPDATE ${assignments} a SET hold_checked_at=clock_timestamp() FROM batch b
+          WHERE a.table_id=b.table_id AND a.row_id=b.row_id RETURNING a.table_id,a.row_id,a.generation,a.completion_hold`,
+        )
+      ).rows,
+    );
+  for (const row of rows) await releaseHeldRow(tx, row);
+}
+
+export async function releaseHeldRow(
+  tx: AgentTransaction,
+  row: AssignmentIdentity & { completion_hold: string | null },
+) {
+  if (!row.completion_hold) return false;
+  const gate = await completionGate(tx, row);
+  if (gate.next === null || (gate.next === 'agent' && row.completion_hold !== 'agent'))
+    return wakeRow(tx, row.table_id, row.row_id);
+  return false;
+}
+
 export function createRowAssignments(options: {
   runtime: AgentStorage;
   start: Starter;
@@ -446,6 +510,7 @@ export function createRowAssignments(options: {
     return runtime.transaction(workspaceId, agentCompatibility, async tx => {
       const installed = await relationInstalled(tx.client, relation(tx, 'tf_row_assignments'));
       if (!installed) return { stops: [], installed: false };
+      await releaseHeld(tx);
       await tx.client.query(
         `UPDATE ${relation(tx, 'tf_row_assignments')} SET run_state='queued',pending_wakes=pending_wakes+1,wake_at=NULL,queued_at=clock_timestamp(),updated_at=clock_timestamp()
         WHERE wake_at<=clock_timestamp() AND current_task_id IS NULL AND run_state<>'stopped'`,
@@ -481,14 +546,14 @@ export function createRowAssignments(options: {
       const stops: { taskId: string; userId: string }[] = [];
       for (const row of rows) {
         const taskId = row.current_task_id!;
-        const close = async (outcome: string, state: string, reason: string | null) => {
+        const close = async (outcome: string, state: string, reason: string | null, hold: string | null = null) => {
           await tx.client.query(
             `UPDATE ${relation(tx, 'tf_row_assignment_runs')} SET ended_at=clock_timestamp(),outcome=$2 WHERE task_id=$1 AND ended_at IS NULL`,
             [taskId, outcome],
           );
           await tx.client.query(
-            `UPDATE ${relation(tx, 'tf_row_assignments')} SET current_task_id=NULL,run_state=$3,reason=$4,updated_at=clock_timestamp() WHERE table_id=$1 AND row_id=$2`,
-            [row.table_id, row.row_id, state, reason],
+            `UPDATE ${relation(tx, 'tf_row_assignments')} SET current_task_id=NULL,run_state=$3,reason=$4,updated_at=clock_timestamp() ${hasAssignmentEvidence(tx) ? ',completion_hold=$5,hold_checked_at=NULL' : ''} WHERE table_id=$1 AND row_id=$2`,
+            [row.table_id, row.row_id, state, reason, ...(hasAssignmentEvidence(tx) ? [hold] : [])],
           );
         };
         if (row.run_state === 'stopped' || row.run_generation !== row.generation) {
@@ -524,7 +589,7 @@ export function createRowAssignments(options: {
         if (row.status === 'pending') {
           if (row.run_state !== 'working') {
             await tx.client.query(
-              `UPDATE ${relation(tx, 'tf_row_assignments')} SET run_state='working',reason=NULL,updated_at=clock_timestamp() WHERE table_id=$1 AND row_id=$2`,
+              `UPDATE ${relation(tx, 'tf_row_assignments')} SET run_state='working',reason=NULL,updated_at=clock_timestamp() ${hasAssignmentEvidence(tx) ? ',completion_hold=NULL' : ''} WHERE table_id=$1 AND row_id=$2`,
               [row.table_id, row.row_id],
             );
             await syncRunState(tx, row.table_id, row.row_id, 'working');
@@ -583,6 +648,19 @@ export function createRowAssignments(options: {
           [outcome, state, reason] = ['waiting', 'waiting', pauseReasons[row.pause_reason ?? ''] ?? 'Paused'];
         else
           [outcome, state, reason] = ['failed', 'failed', failureReasons[row.failure_reason ?? ''] ?? 'The run failed'];
+        let held: Awaited<ReturnType<typeof completionGate>> | null = null;
+        let retry = false;
+        if (row.status === 'completed') await recordReadbackEvidence(tx, row, taskId, parsed.evidence);
+        if (row.status === 'completed' && state === 'done') {
+          const gate = await completionGate(tx, row);
+          if (gate.held.length) {
+            held = gate;
+            retry =
+              gate.next === 'agent' &&
+              (await heldRetries(tx, row.table_id, row.row_id, row.generation)) < maxEvidenceRetries;
+            [outcome, state, reason] = ['waiting', 'waiting', gate.reason];
+          }
+        }
         let persistedClarification = false;
         if (state === 'waiting') {
           const fallbackDraft =
@@ -618,7 +696,22 @@ export function createRowAssignments(options: {
             ? parsed.note
             : [parsed.note, clarificationDraft.summary].filter(Boolean).join('\n\n');
         if (visibleNote) await postNote(tx, row, taskId, 'progress', visibleNote);
-        await close(outcome, state, reason);
+        await close(outcome, state, reason, held?.next);
+        if (held) {
+          await postNote(tx, row, taskId, 'event', {
+            type: 'completion-held',
+            generation: row.generation,
+            retry,
+            reason,
+            next: held.next,
+            held: held.held.slice(0, 20),
+          });
+          if (retry)
+            await tx.client.query(
+              `UPDATE ${relation(tx, 'tf_row_assignments')} SET pending_wakes=pending_wakes+1 WHERE table_id=$1 AND row_id=$2`,
+              [row.table_id, row.row_id],
+            );
+        }
         const unseen = (
           await tx.client.query(
             `SELECT 1 FROM ${relation(tx, 'tf_agent_task_messages')} m WHERE m.task_id=$1 AND m.role='owner' AND m.sequence>0
@@ -643,8 +736,8 @@ export function createRowAssignments(options: {
           await cancelRowWaitConditions(tx, row.table_id, row.row_id);
         }
         await syncRunState(tx, row.table_id, row.row_id, state);
-        if (state === 'waiting') {
-          const summary = visibleNote || reason || 'Waiting for a person';
+        if (state === 'waiting' && !retry) {
+          const summary = (held ? reason : visibleNote || reason) || 'Waiting for a person';
           const wokeDelegator = await notifyDelegatorAgent(tx, row, 'waiting', taskId, summary);
           if (!wokeDelegator) await notifySponsor(tx, row, 'waiting', taskId, reason ?? 'Waiting for a person');
           await enqueueTaskOriginUpdate(tx, {
@@ -812,7 +905,7 @@ export function createRowAssignments(options: {
           await hold(row, 'queued', 'Waiting: the workspace limit on working rows is reached');
           continue;
         }
-        const brief = await runBrief(tx, row.table_id, row.row_id, row.agent_name, row.agent_id);
+        const brief = await runBrief(tx, row.table_id, row.row_id, row.agent_name, row.agent_id, row.generation);
         if (!brief) {
           await hold(row, 'waiting', 'Row unavailable');
           continue;

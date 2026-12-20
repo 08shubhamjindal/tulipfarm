@@ -10,6 +10,8 @@ import { runStateOf, taskFields } from '@tulipfarm/tables/tasks-table';
 import { fixture, loadPlatformBaseline } from '../../workspace-storage/test/integration/fixture.ts';
 import { createInboxSlackNotifier } from '../src/inbox-slack.ts';
 import { invokeAgentChatTool } from '../src/agent-chat-tools.ts';
+import { heldReasons } from '../src/assignment-evidence.ts';
+import { defaultTaskLimits } from '../src/contracts.ts';
 import { createRowAssignments, deliverComment, deliverRowFiles } from '../src/row-assignments.ts';
 import { createRowWork } from '../src/row-work.ts';
 import { changeRowAttachments } from '../src/row-attachments.ts';
@@ -224,8 +226,13 @@ test(
   async t => {
     const { workspace: ws, s, query, agentId, create, assignment, started, engine } = await harness(t);
     await query(`UPDATE ${s}.tf_agent_assignment_limits SET concurrent=5 WHERE agent_id=$1`, [agentId]);
+    const budget = defaultTaskLimits.credits;
+    const unit = budget / 10;
+    assert.ok(Number.isInteger(unit), 'The fixture scales with the default run budget');
+    const cap = 15 * unit;
     await query(
-      `INSERT INTO ${s}.tf_workspace_assignment_limits(concurrent,time_zone,daily_credits) VALUES(10,'Pacific/Kiritimati',150)`,
+      `INSERT INTO ${s}.tf_workspace_assignment_limits(concurrent,time_zone,daily_credits) VALUES(10,'Pacific/Kiritimati',$1)`,
+      [cap],
     );
     const spend = (flow, credits, at) =>
       query(
@@ -236,27 +243,27 @@ test(
 
     const earlier = await create('Earlier row');
     await engine.step(ws.id);
-    assert.equal(started[0].limits.credits, 100, 'Without a cap reached, a run gets the usual 100-credit budget');
+    assert.equal(started[0].limits.credits, budget, 'Without a cap reached, a run gets the default budget');
     const { current_task_id: earlierTask } = await assignment(earlier.id);
     const [{ flow }] = await query(`SELECT flow_id::text AS flow FROM ${s}.tf_agent_tasks WHERE id=$1`, [earlierTask]);
     await query(`UPDATE ${s}.tf_agent_tasks SET status='completed' WHERE id=$1`, [earlierTask]);
-    await spend(flow, 40);
+    await spend(flow, 4 * unit);
     const [{ utc, local }] = await query(
       `SELECT date_trunc('day',clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS utc,
       date_trunc('day',clock_timestamp() AT TIME ZONE 'Pacific/Kiritimati') AT TIME ZONE 'Pacific/Kiritimati' AS local`,
     );
     const localLater = local > utc;
-    await spend(flow, 30, new Date(Math.max(utc.getTime(), local.getTime()) - 60_000));
-    const spentToday = 40 + (localLater ? 0 : 30);
+    await spend(flow, 3 * unit, new Date(Math.max(utc.getTime(), local.getTime()) - 60_000));
+    const spentToday = 4 * unit + (localLater ? 0 : 3 * unit);
 
     const first = await create('First capped row');
     await engine.step(ws.id);
-    const firstCredits = Math.min(100, 150 - spentToday);
+    const firstCredits = Math.min(budget, cap - spentToday);
     assert.equal(started[1].limits.credits, firstCredits);
     const second = await create('Second capped row');
     const third = await create('Third capped row');
     await engine.step(ws.id);
-    const left = 150 - spentToday - firstCredits;
+    const left = cap - spentToday - firstCredits;
     const held = left >= 1 ? third : second;
     if (left >= 1) assert.equal(started[2].limits.credits, left, 'A working run counts its whole budget');
     assert.equal(
@@ -789,6 +796,396 @@ test(
       await query(`SELECT kind FROM ${s}.tf_inbox_items WHERE row_id=$1 AND resolved_at IS NULL`, [fallbackRowId]),
       [{ kind: 'waiting' }],
       'falls back to human inbox when parent agent is disabled',
+    );
+  },
+);
+
+test(
+  'requirements and their evidence belong to one assignment generation and do not carry into a reassignment',
+  { timeout: 60000 },
+  async t => {
+    const h = await harness(t);
+    const work = createRowWork(h.runtime, commonCompatibility);
+    const row = await h.create('Close out the supplier contract');
+    await h.engine.step(h.workspace.id);
+    const { current_task_id: firstTask } = await h.assignment(row.id);
+    const { id: staleId } = await work.addRequirement(h.workspace.id, h.workspace.userId, h.tableId, row.id, {
+      description: 'The contract record reads closed',
+      target: { tableId: h.tableId, recordId: row.id, fieldId: taskFields.title, expected: 'closed' },
+      verifier: 'readback',
+    });
+
+    for (const assignee of [
+      { kind: 'actor', actor: { type: 'member', id: h.workspace.membershipId } },
+      { kind: 'actor', actor: { type: 'agent', id: h.agentId } },
+    ]) {
+      const current = await h.tables.read(h.workspace.id, h.workspace.userId, { ...h.base, recordId: row.id });
+      await h.tables.mutate(h.workspace.id, h.workspace.userId, {
+        ...h.base,
+        kind: 'update',
+        recordId: row.id,
+        expectedToken: current.token,
+        values: { [taskFields.assignee]: assignee },
+      });
+    }
+    let nextTask = null;
+    for (let step = 0; step < 3 && !nextTask; step++) {
+      await h.engine.step(h.workspace.id);
+      const { current_task_id } = await h.assignment(row.id);
+      if (current_task_id && current_task_id !== firstTask) nextTask = current_task_id;
+    }
+    assert.ok(nextTask, 'The reassigned row starts a fresh run');
+    const reassigned = briefSections(h.started.at(-1).text);
+    assert.doesNotMatch(
+      reassigned.active,
+      /Verification requirements/,
+      'The new generation has no pending requirement',
+    );
+    assert.doesNotMatch(reassigned.active, new RegExp(staleId), 'The new run brief omits the old requirement');
+    assert.match(
+      reassigned.history,
+      new RegExp(
+        `"type":"requirement-added".*"requirementId":"${staleId}"|"requirementId":"${staleId}".*"type":"requirement-added"`,
+      ),
+      'The thread keeps the earlier requirement as history',
+    );
+    assert.deepEqual(
+      (await work.assignmentEvidence(h.workspace.id, h.workspace.userId, h.tableId, row.id)).requirements,
+      [],
+    );
+    await assert.rejects(
+      work.attestRequirement(h.workspace.id, h.workspace.userId, h.tableId, row.id, staleId, {
+        summary: 'Checked the old contract',
+      }),
+      AccessDenied,
+    );
+    await assert.rejects(
+      work.withdrawRequirement(h.workspace.id, h.workspace.userId, h.tableId, row.id, staleId),
+      AccessDenied,
+    );
+
+    await finishRun(h, nextTask, `Closed.\nEVIDENCE: ${staleId} CT-5 closed\nSTATUS: done`, [
+      { call: { tool: 'members.find', query: 'CT-5' }, status: 'completed', result: { id: 'CT-5' } },
+    ]);
+    await h.engine.step(h.workspace.id);
+    assert.equal((await h.assignment(row.id)).run_state, 'done', 'An earlier generation requirement never holds');
+    assert.equal(
+      (await h.query(`SELECT count(*)::int AS n FROM ${h.s}.tf_row_assignment_evidence`))[0].n,
+      0,
+      'Evidence is never recorded against another generation requirement',
+    );
+  },
+);
+
+test('a second sweep reaches an eligible assignment behind fifty held rows', { timeout: 60000 }, async t => {
+  const h = await harness(t);
+  const last = await h.create('Verify release');
+  await h.query(
+    `INSERT INTO ${h.s}.tf_row_assignments(table_id,row_id,agent_id,sponsor_membership_id,generation,run_state,completion_hold)
+ SELECT $1,gen_random_uuid(),$2,$3,1,'waiting','person' FROM generate_series(1,50)`,
+    [h.tableId, h.agentId, h.workspace.membershipId],
+  );
+  await h.query(`INSERT INTO ${h.s}.tf_row_assignment_requirements(id,table_id,row_id,generation,description,verifier,created_by_membership_id)
+ SELECT gen_random_uuid(),table_id,row_id,generation,'Confirm','person',sponsor_membership_id FROM ${h.s}.tf_row_assignments WHERE completion_hold='person'`);
+  await h.query(
+    `UPDATE ${h.s}.tf_row_assignments SET run_state='waiting',pending_wakes=0,completion_hold='person',hold_checked_at=clock_timestamp()-interval '1 day' WHERE row_id=$1`,
+    [last.id],
+  );
+  await h.engine.step(h.workspace.id);
+  assert.equal(h.started.length, 0);
+  await h.engine.step(h.workspace.id);
+  assert.equal(h.started.length, 1);
+});
+
+function briefSections(text) {
+  const at = text.indexOf('\nRow thread, oldest first:');
+  assert.ok(at > 0, 'The brief carries row thread history');
+  return { active: text.slice(0, at), history: text.slice(at) };
+}
+
+async function finishRun(h, taskId, reply, calls) {
+  const runId = randomUUID();
+  await h.query(
+    `INSERT INTO ${h.s}.tf_agent_runs(id,agent_id,activation_id,definition_revision,kind,user_id,membership_id,scope,task_id,task_generation)
+      SELECT $1,agent_id,activation_id,definition_revision,'delegated',owner_user_id,owner_membership_id,scope,id,generation
+      FROM ${h.s}.tf_agent_tasks WHERE id=$2`,
+    [runId, taskId],
+  );
+  const ids = [];
+  for (const [sequence, call] of calls.entries()) {
+    const id = randomUUID();
+    ids.push(id);
+    await h.query(
+      `INSERT INTO ${h.s}.tf_agent_tool_calls(id,run_id,sequence,call,status,result) VALUES($1,$2,$3,$4,$5,$6)`,
+      [id, runId, sequence, JSON.stringify(call.call), call.status, call.result ? JSON.stringify(call.result) : null],
+    );
+  }
+  await h.query(
+    `INSERT INTO ${h.s}.tf_agent_task_messages(task_id,sequence,generation,role,text,sources) VALUES($1,1,0,'agent',$2,'[]')`,
+    [taskId, reply],
+  );
+  await h.query(`UPDATE ${h.s}.tf_agent_tasks SET status='completed' WHERE id=$1`, [taskId]);
+  return ids;
+}
+
+const events = async (h, rowId) =>
+  (
+    await h.query(
+      `SELECT event FROM ${h.s}.tf_row_thread_items WHERE row_id=$1 AND kind='event' ORDER BY created_at,id`,
+      [rowId],
+    )
+  ).map(row => row.event);
+
+test('a done reply without requirements or open actions still closes the row', { timeout: 60000 }, async t => {
+  const h = await harness(t);
+  const row = await h.create('Write the weekly summary');
+  await h.engine.step(h.workspace.id);
+  const { current_task_id: taskId } = await h.assignment(row.id);
+  await finishRun(h, taskId, 'Posted it.\nSTATUS: done', [
+    { call: { tool: 'members.find', query: 'ops' }, status: 'completed', result: { members: [] } },
+  ]);
+  await h.engine.step(h.workspace.id);
+  assert.equal((await h.assignment(row.id)).run_state, 'done');
+  assert.equal((await events(h, row.id)).filter(event => event.type === 'completion-held').length, 0);
+});
+
+test(
+  'an action with no recorded outcome holds a done reply until a person reconciles it, and is never listed for repeat',
+  { timeout: 60000 },
+  async t => {
+    const h = await harness(t);
+    const work = createRowWork(h.runtime, commonCompatibility);
+    const row = await h.create('Refund the duplicate charge');
+    await h.engine.step(h.workspace.id);
+    const { current_task_id: taskId } = await h.assignment(row.id);
+    const [operationId] = await finishRun(h, taskId, 'Refunded it.\nSTATUS: done', [
+      { call: { tool: 'rows.update', recordId: randomUUID() }, status: 'pending' },
+    ]);
+    await h.engine.step(h.workspace.id);
+    assert.deepEqual(await h.assignment(row.id), {
+      run_state: 'waiting',
+      reason: heldReasons.reconcile,
+      current_task_id: null,
+    });
+    const held = (await events(h, row.id)).find(event => event.type === 'completion-held');
+    assert.equal(held.retry, false, 'An unconfirmed effect goes to a person, not back to the agent');
+    assert.deepEqual(held.held, [
+      { kind: 'effect', operationId, tool: 'rows.update', state: 'no-recorded-outcome', next: 'reconcile' },
+    ]);
+    assert.deepEqual(
+      await h.query(`SELECT kind FROM ${h.s}.tf_inbox_items WHERE row_id=$1 AND resolved_at IS NULL`, [row.id]),
+      [{ kind: 'waiting' }],
+    );
+    await h.engine.step(h.workspace.id);
+    assert.equal(h.started.length, 1, 'A held row is not re-run on its own');
+
+    await assert.rejects(
+      work.reconcileOperation(h.workspace.id, h.workspace.userId, h.tableId, row.id, {
+        operationId: randomUUID(),
+        observation: 'not-performed',
+        notes: 'Not ours',
+      }),
+      AccessDenied,
+    );
+    await assert.rejects(
+      work.reconcileOperation(h.workspace.id, h.workspace.userId, h.tableId, row.id, {
+        operationId,
+        observation: 'completed',
+        notes: 'No record ID given',
+      }),
+    );
+    const unknown = await work.reconcileOperation(h.workspace.id, h.workspace.userId, h.tableId, row.id, {
+      operationId,
+      observation: 'still-unknown',
+      notes: 'Provider has no answer yet',
+    });
+    assert.equal(unknown.next, 'reconcile', 'Still unknown never counts as resolved');
+    assert.equal((await h.assignment(row.id)).run_state, 'waiting');
+
+    const resolved = await work.reconcileOperation(h.workspace.id, h.workspace.userId, h.tableId, row.id, {
+      operationId,
+      observation: 'completed',
+      providerRecordId: 'RF-1001',
+      notes: 'Refund RF-1001 is visible in the provider dashboard',
+    });
+    assert.deepEqual(resolved.held, []);
+    assert.equal((await h.assignment(row.id)).run_state, 'queued', 'Reconciliation resumes the work');
+    await h.engine.step(h.workspace.id);
+    assert.equal(h.started.length, 2);
+    const resumed = briefSections(h.started[1].text);
+    assert.doesNotMatch(
+      resumed.active,
+      /Actions with an unconfirmed outcome/,
+      'No action is pending after reconciliation',
+    );
+    assert.doesNotMatch(resumed.active, new RegExp(operationId), 'A reconciled action is no longer pending');
+    assert.match(
+      resumed.history,
+      new RegExp(
+        `"type":"operation-reconciled".*"operationId":"${operationId}"|"operationId":"${operationId}".*"type":"operation-reconciled"`,
+      ),
+      'The thread keeps the reconciliation as history',
+    );
+
+    const conflict = await work.reconcileOperation(h.workspace.id, h.workspace.userId, h.tableId, row.id, {
+      operationId,
+      observation: 'not-performed',
+      notes: 'Second look shows no refund',
+    });
+    assert.deepEqual(conflict.held, [{ kind: 'conflict', operationId, tool: 'rows.update', next: 'reconcile' }]);
+    const observe = (resolveConflict: boolean) =>
+      work.reconcileOperation(h.workspace.id, h.workspace.userId, h.tableId, row.id, {
+        operationId,
+        observation: 'completed',
+        providerRecordId: 'refund-1',
+        notes: 'Checked the posted ledger entry',
+        resolveConflict,
+      });
+    assert.equal((await observe(false)).held[0]?.kind, 'conflict');
+    assert.deepEqual((await observe(true)).held, []);
+    const later = await work.reconcileOperation(h.workspace.id, h.workspace.userId, h.tableId, row.id, {
+      operationId,
+      observation: 'not-performed',
+      notes: 'Provider disputes posting',
+    });
+    assert.equal(later.held[0]?.kind, 'conflict');
+    assert.ok(
+      (await h.query(`SELECT id FROM ${h.s}.tf_row_assignment_reconciliations WHERE operation_id=$1`, [operationId]))
+        .length >= 5,
+    );
+  },
+);
+
+test(
+  'a readback requirement closes only on an exact record from a read-only call, with bounded agent retries',
+  { timeout: 60000 },
+  async t => {
+    const h = await harness(t);
+    const work = createRowWork(h.runtime, commonCompatibility);
+    const row = await h.create('Confirm the replacement order shipped');
+    const target = { tableId: h.tableId, recordId: randomUUID(), fieldId: taskFields.title, expected: 'shipped' };
+    const call = {
+      tool: 'rows.get',
+      tableId: h.tableId,
+      recordId: target.recordId,
+      expectedAppliedRevision: h.base.revision,
+    };
+    const result = {
+      record: { id: target.recordId, values: { [taskFields.title]: { kind: 'text', value: 'shipped' } } },
+    };
+    await h.engine.step(h.workspace.id);
+    const { current_task_id: firstTask } = await h.assignment(row.id);
+    const { id: requirementId } = await work.addRequirement(h.workspace.id, h.workspace.userId, h.tableId, row.id, {
+      description: 'The order record reads shipped',
+      target,
+      verifier: 'readback',
+    });
+    await finishRun(h, firstTask, `Shipped.\nEVIDENCE: ${requirementId} ${target.recordId} claimed\nSTATUS: done`, [
+      { call, status: 'completed', result: { related: result.record } },
+      { call: { ...call, tableId: randomUUID() }, status: 'completed', result },
+      {
+        call,
+        status: 'completed',
+        result: { record: { id: target.recordId, values: { [taskFields.title]: { kind: 'text', value: 'pending' } } } },
+      },
+      { call: { tool: 'members.find', query: 'ORD-42' }, status: 'completed', result: { id: 'ORD-42' } },
+      { call: { tool: 'rows.update', note: 'ORD-99' }, status: 'completed', result: { id: 'ORD-99' } },
+    ]);
+    await h.engine.step(h.workspace.id);
+    assert.deepEqual(await h.assignment(row.id), {
+      run_state: 'waiting',
+      reason: heldReasons.evidence,
+      current_task_id: null,
+    });
+    assert.equal((await events(h, row.id)).find(event => event.type === 'completion-held').retry, true);
+    assert.equal(
+      (await h.query(`SELECT count(*)::int AS n FROM ${h.s}.tf_row_assignment_evidence`))[0].n,
+      0,
+      'A write result or an unseen record is not evidence',
+    );
+
+    await h.engine.step(h.workspace.id);
+    assert.equal(h.started.length, 2, 'The agent gets another run to read the record back');
+    assert.match(h.started[1].text, new RegExp(requirementId));
+    assert.match(h.started[1].text, /EVIDENCE: <requirement id> <record id>/);
+    const { current_task_id: secondTask } = await h.assignment(row.id);
+    await finishRun(
+      h,
+      secondTask,
+      `Read it back.\nEVIDENCE: ${requirementId} ${target.recordId} Status shipped\nSTATUS: done`,
+      [{ call, status: 'completed', result }],
+    );
+    await h.engine.step(h.workspace.id);
+    assert.equal((await h.assignment(row.id)).run_state, 'done');
+    assert.equal(
+      (
+        await h.query(`SELECT record_id FROM ${h.s}.tf_row_assignment_evidence WHERE requirement_id=$1`, [
+          requirementId,
+        ])
+      )[0].record_id,
+      target.recordId,
+    );
+  },
+);
+
+test(
+  'a person-verified requirement waits for the person, and agent retries stop at the bound',
+  { timeout: 60000 },
+  async t => {
+    const h = await harness(t);
+    const work = createRowWork(h.runtime, commonCompatibility);
+    const row = await h.create('Grant the contractor access');
+    await h.engine.step(h.workspace.id);
+    const { current_task_id: taskId } = await h.assignment(row.id);
+    const { id: requirementId } = await work.addRequirement(h.workspace.id, h.workspace.userId, h.tableId, row.id, {
+      description: 'An admin confirms the access level',
+      verifier: 'person',
+    });
+    await finishRun(h, taskId, `Granted.\nEVIDENCE: ${requirementId} USR-7 granted\nSTATUS: done`, [
+      { call: { tool: 'members.find', query: 'USR-7' }, status: 'completed', result: { id: 'USR-7' } },
+    ]);
+    await h.engine.step(h.workspace.id);
+    assert.deepEqual(await h.assignment(row.id), {
+      run_state: 'waiting',
+      reason: heldReasons.person,
+      current_task_id: null,
+    });
+    await h.engine.step(h.workspace.id);
+    assert.equal(h.started.length, 1, 'An agent readback cannot satisfy a person check');
+
+    await work.attestRequirement(h.workspace.id, h.workspace.userId, h.tableId, row.id, requirementId, {
+      summary: 'Checked the admin console: read-only access',
+    });
+    assert.equal((await h.assignment(row.id)).run_state, 'queued');
+    await h.engine.step(h.workspace.id);
+    const { current_task_id: closing } = await h.assignment(row.id);
+    await finishRun(h, closing, 'Confirmed.\nSTATUS: done', []);
+    await h.engine.step(h.workspace.id);
+    assert.equal((await h.assignment(row.id)).run_state, 'done');
+
+    const other = await h.create('Rotate the shared key');
+    await h.engine.step(h.workspace.id);
+    await work.addRequirement(h.workspace.id, h.workspace.userId, h.tableId, other.id, {
+      description: 'The new key is read back',
+      target: { tableId: h.tableId, recordId: other.id, fieldId: taskFields.title, expected: 'rotated' },
+      verifier: 'readback',
+    });
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      const { current_task_id: attemptTask } = await h.assignment(other.id);
+      await finishRun(h, attemptTask, 'Rotated.\nSTATUS: done', []);
+      await h.engine.step(h.workspace.id);
+      if (attempt < 2) await h.engine.step(h.workspace.id);
+    }
+    const retries = (await events(h, other.id)).filter(event => event.type === 'completion-held');
+    assert.deepEqual(
+      retries.map(event => event.retry),
+      [true, true, false],
+    );
+    assert.equal((await h.assignment(other.id)).reason, heldReasons.evidence);
+    assert.deepEqual(
+      await h.query(`SELECT kind FROM ${h.s}.tf_inbox_items WHERE row_id=$1 AND resolved_at IS NULL`, [other.id]),
+      [{ kind: 'waiting' }],
+      'After the retry bound the owner is asked to act',
     );
   },
 );
