@@ -39,7 +39,7 @@ import {
   type PlanFailure,
   googleSchema,
   anthropicToolChoice,
-  azureToolSchema,
+  chatToolSchema,
   isPlainRecord,
   openAiShapedRequest,
   googlePromptFeedbackSchema,
@@ -789,7 +789,7 @@ function nativeWire(
                   function: {
                     name: tool.name,
                     description: tool.description,
-                    parameters: azureToolSchema(tool.parameters),
+                    parameters: chatToolSchema(tool.parameters, config.provider, base),
                   },
                 })),
                 tool_choice: required ? { type: 'function', function: { name: required } } : 'auto',

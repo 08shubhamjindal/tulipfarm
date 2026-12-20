@@ -384,11 +384,9 @@ export function anthropicToolChoice(capabilities: ModelCapabilities) {
     ? { type: 'auto', disable_parallel_tool_use: true }
     : { type: 'tool', name: 'select_action', disable_parallel_tool_use: true };
 }
-function azureTools(capabilities: ModelCapabilities, description: string, parameters: object) {
+function azureTools(capabilities: ModelCapabilities, description: string, parameters: unknown) {
   return {
-    tools: [
-      { type: 'function', function: { name: 'select_action', description, parameters: azureToolSchema(parameters) } },
-    ],
+    tools: [{ type: 'function', function: { name: 'select_action', description, parameters } }],
     tool_choice:
       capabilities.toolChoice === 'auto' ? 'auto' : { type: 'function', function: { name: 'select_action' } },
     parallel_tool_calls: false,
@@ -396,11 +394,14 @@ function azureTools(capabilities: ModelCapabilities, description: string, parame
 }
 
 const azureSchemas = new WeakMap<object, unknown>();
-export function azureToolSchema(parameters: object) {
-  let converted = azureSchemas.get(parameters);
+const ollamaSchemas = new WeakMap<object, unknown>();
+export function chatToolSchema(parameters: object, provider: string, base: string) {
+  const localOllama = provider === 'openai-compatible' && base === 'http://host.docker.internal:11434/v1/';
+  const cache = localOllama ? ollamaSchemas : azureSchemas;
+  let converted = cache.get(parameters);
   if (converted === undefined) {
-    converted = azureSchema(parameters);
-    azureSchemas.set(parameters, converted);
+    converted = azureSchema(parameters, localOllama);
+    cache.set(parameters, converted);
   }
   return converted;
 }
@@ -411,19 +412,24 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
   return prototype === Object.prototype || prototype === null;
 }
 
-function azureSchema(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(azureSchema);
+function azureSchema(value: unknown, localOllama: boolean): unknown {
+  if (Array.isArray(value)) return value.map(item => azureSchema(item, localOllama));
   if (!isPlainRecord(value)) return value;
   return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => {
-      if (key === 'const') return ['enum', [item]];
-      if (key === 'enum' || key === 'examples' || key === 'default') return [key, item];
-      if (key === 'properties' || key === 'patternProperties' || key === '$defs' || key === 'definitions') {
-        if (!isPlainRecord(item)) throw new TypeError(`JSON Schema ${key} must be an object`);
-        return [key, Object.fromEntries(Object.entries(item).map(([name, schema]) => [name, azureSchema(schema)]))];
-      }
-      return [key, azureSchema(item)];
-    }),
+    Object.entries(value)
+      .filter(([key, item]) => !(localOllama && key === 'maxLength' && typeof item === 'number' && item > 2000))
+      .map(([key, item]) => {
+        if (key === 'const') return ['enum', [item]];
+        if (key === 'enum' || key === 'examples' || key === 'default') return [key, item];
+        if (key === 'properties' || key === 'patternProperties' || key === '$defs' || key === 'definitions') {
+          if (!isPlainRecord(item)) throw new TypeError(`JSON Schema ${key} must be an object`);
+          return [
+            key,
+            Object.fromEntries(Object.entries(item).map(([name, schema]) => [name, azureSchema(schema, localOllama)])),
+          ];
+        }
+        return [key, azureSchema(item, localOllama)];
+      }),
   );
 }
 
@@ -462,7 +468,7 @@ export function openAiShapedRequest(
       model: config.model,
       messages,
       max_completion_tokens: config.maxOutputTokens,
-      ...(schema ? azureTools(capabilities, description, schema) : {}),
+      ...(schema ? azureTools(capabilities, description, chatToolSchema(schema, config.provider, wire.base)) : {}),
       ...reasoningRequestFields(capabilities, Boolean(schema)),
     },
   };
